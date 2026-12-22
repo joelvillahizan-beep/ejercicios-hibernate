@@ -1,0 +1,79 @@
+name: Pruebas reales de Hibernate
+on:
+  push:
+    branches: [pruebas-ejecucion]
+permissions:
+  contents: read
+jobs:
+  ejecucion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: prueba_hibernate
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -pprueba_hibernate"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Preparar base de prueba y ejecutar los cuatro programas
+        shell: bash
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidencias
+          docker exec -i "$MYSQL_CONTAINER" mysql -u root -pprueba_hibernate < .github/pruebas/fixture.sql
+          echo "Usuario de GitHub: $GITHUB_ACTOR"
+          echo "Usuario del runner: $(whoami)"
+          echo "Fecha y hora de Madrid: $(TZ=Europe/Madrid date -Iseconds)"
+          echo "Versión MySQL:"
+          docker exec "$MYSQL_CONTAINER" mysql -uroot -pprueba_hibernate -e "SELECT VERSION(),CURRENT_USER(),NOW()"
+          for proyecto in 01-Localidades 02-Colegio 03-Retenciones 04-Aseguradora; do
+            echo "==== $proyecto: compilación ===="
+            echo "Usuario: $GITHUB_ACTOR | Fecha y hora: $(TZ=Europe/Madrid date -Iseconds)"
+            (
+              cd "$proyecto"
+              sed -i 's/CAMBIAR_CONTRASENA/prueba_hibernate/g;s/>true<\//>false<\//g' src/main/resources/hibernate.cfg.xml
+              mvn -B -q package dependency:build-classpath -Dmdep.outputFile=classpath.txt
+            )
+            echo "==== $proyecto: ejecución ===="
+            echo "Usuario: $GITHUB_ACTOR | Fecha y hora: $(TZ=Europe/Madrid date -Iseconds)"
+            case "$proyecto" in
+              01-Localidades) printf '1\n999\nFuenlabrada\n1000\n2000\nMadrid\n2\n999\n3\n999\n1200\n5\n4\n999\n2\n999\n6\n' > evidencias/entrada.txt ;;
+              02-Colegio) : > evidencias/entrada.txt ;;
+              03-Retenciones) : > evidencias/entrada.txt ;;
+              04-Aseguradora) printf '5\n1\n1\n2026-12-22\nConsulta de prueba\n100\n2\n1\n3\n12\n2\n1\n4\n12\n2\n1\n6\n' > evidencias/entrada.txt ;;
+            esac
+            cp="$proyecto/target/classes:$(cat "$proyecto/classpath.txt")"
+            java -Dfile.encoding=UTF-8 -cp "$cp" Main < evidencias/entrada.txt | tee "evidencias/$proyecto.txt"
+            case "$proyecto" in
+              01-Localidades) grep -Fq 'Localidad 999 añadida.' "evidencias/$proyecto.txt"; grep -Fq 'Censo: 1200' "evidencias/$proyecto.txt"; grep -Fq 'Localidad 999 eliminada.' "evidencias/$proyecto.txt"; grep -Fq 'La localidad no existe.' "evidencias/$proyecto.txt" ;;
+              02-Colegio) grep -Fq 'Baja de matrícula 5' "evidencias/$proyecto.txt"; grep -Fq 'Matrícula 11: nueva nota 10' "evidencias/$proyecto.txt"; grep -Fq 'ALUMNOS ACTUALIZADOS' "evidencias/$proyecto.txt" ;;
+              03-Retenciones) grep -Fq 'Registros calculados: 14' "evidencias/$proyecto.txt"; grep -Fq 'Empleado9 | CONTABILIDAD | 4100.00 | 820.00 | 3280.00' "evidencias/$proyecto.txt" ;;
+              04-Aseguradora) grep -Fq 'PRUEBA001' "evidencias/$proyecto.txt"; grep -Fq '29060.0' "evidencias/$proyecto.txt"; grep -Fq 'Seguro 5: 0' "evidencias/$proyecto.txt"; grep -Fq 'Coste actualizado: 105.0' "evidencias/$proyecto.txt"; grep -Fq 'Asistencia 12 eliminada.' "evidencias/$proyecto.txt" ;;
+            esac
+            echo "PRUEBA CORRECTA: $proyecto"
+          done
+          echo "==== 02-Colegio: matrícula no existente ===="
+          docker exec "$MYSQL_CONTAINER" mysql -uroot -pprueba_hibernate Colegio -e "DELETE FROM Cambios; INSERT INTO Cambios(Tipo,Matricula,Incremento) VALUES ('MD',99,1);"
+          printf 's\nPrueba\nAlta\n7\n' | java -Dfile.encoding=UTF-8 -cp "02-Colegio/target/classes:$(cat 02-Colegio/classpath.txt)" Main | tee evidencias/02-Colegio-alta.txt
+          grep -Fq 'Alta de matrícula 99' evidencias/02-Colegio-alta.txt
+          echo "PRUEBA CORRECTA: alta de matrícula inexistente"
+          echo "Fecha final: $(TZ=Europe/Madrid date -Iseconds)"
+      - name: Guardar salidas de prueba
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-hibernate
+          path: evidencias/
